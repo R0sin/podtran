@@ -72,18 +72,14 @@ podtran run "https://example.com/episode.mp3" --preview
 
 ### 3. 找到输出
 
-完成后，终端会显示输出文件路径。默认保存在：
+完成后，最终 MP3 会直接输出到执行命令时的当前目录（可通过 `-o / --output` 或配置 `[compose].output_dir` 指定位置），终端也会显示完整路径：
 
-```text
-~/.podtran/artifacts/tasks/<task_id>/final/
-```
+| 任务 | 双语模式（默认） | 纯中文模式（`replace`） |
+| --- | --- | --- |
+| 完整音频 | `<原文件名>.en-zh.mp3` | `<原文件名>.zh.mp3` |
+| 5 分钟预览 | `<原文件名>.en-zh.preview.mp3` | `<原文件名>.zh.preview.mp3` |
 
-| 任务 | 默认输出文件 |
-| --- | --- |
-| 完整音频 | `<原文件名>.interleave.mp3` |
-| 5 分钟预览 | `<原文件名>.preview.interleave.mp3` |
-
-`interleave` 表示英文原声与中文配音交替播放。需要纯中文或调整倍速，见[输出模式与倍速](docs/configuration.md#输出模式与倍速)。
+同名文件会直接覆盖；任务中断后用 `podtran resume` 恢复时，仍会输出到创建任务时记录的目标目录。需要切换纯中文、调整倍速或设置默认输出目录，见[输出模式与倍速](docs/configuration.md#输出模式与倍速)。
 
 ## 查看与恢复任务
 

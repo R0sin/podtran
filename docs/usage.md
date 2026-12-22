@@ -80,7 +80,7 @@ podtran resume --workdir "D:\podtran-data"
       voices.json         # 音色信息
       refs/               # 克隆参考音频
       tts/                # 逐段配音
-      final/              # 最终 MP3
+      final/              # 合成暂存目录（完成后自动迁移至输出路径）
       manifests/          # 阶段状态
       run.log             # 运行日志
     cache/                # 跨任务共享缓存

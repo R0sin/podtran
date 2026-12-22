@@ -210,6 +210,8 @@ class TaskManifest(BaseModel):
     config_snapshot: dict[str, object] = Field(default_factory=dict)
     # None inherits config/environment; empty means explicit direct connection.
     proxy_override: str | None = None
+    output_dir: str = ""
+    output_path: str = ""
     current_stage: str = ""
     status: TaskStatus = "pending"
 

@@ -12,6 +12,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -25,10 +26,12 @@ from rich.table import Table
 from podtran import __version__
 from podtran.artifacts import (
     ArtifactPaths,
+    atomic_move_file,
     atomic_write_text,
     output_refs_exist,
     read_model_list,
     remove_path,
+    resolve_output_ref,
     write_json,
 )
 from podtran.audio import FFMPEG_COMMAND, FFPROBE_COMMAND, prepare_audio
@@ -336,14 +339,23 @@ def run(
     no_proxy: bool = typer.Option(
         False, "--no-proxy", help="Force direct connections; saved for future resumes."
     ),
+    output: Optional[str] = typer.Option(
+        None,
+        "-o",
+        "--output",
+        help="Output file path or directory for the final MP3; overrides compose.output_dir and current directory.",
+    ),
 ) -> None:
     override = _proxy_override(proxy, no_proxy)
+    output_target = _parse_output_target(output) if output is not None else None
     _validate_speaker_bounds(min_speakers, max_speakers)
     _run_task(
         audio,
         config,
         workdir,
         proxy_override=override,
+        output_override=output,
+        output_target=output_target,
         sponsorblock=sponsorblock,
         preview=preview,
         background=background,
@@ -676,8 +688,15 @@ def resume(
     no_proxy: bool = typer.Option(
         False, "--no-proxy", help="Force direct connections; saved for future resumes."
     ),
+    output: Optional[str] = typer.Option(
+        None,
+        "-o",
+        "--output",
+        help="Output file path or directory for the final MP3; saved for future resumes.",
+    ),
 ) -> None:
     override = _proxy_override(proxy, no_proxy)
+    output_target = _parse_output_target(output) if output is not None else None
     _validate_speaker_bounds(min_speakers, max_speakers)
     cfg, _, task_store, cache_store, fingerprints = _load_runtime(config, workdir)
     cfg = _with_translation_provider(cfg, translation_provider)
@@ -688,12 +707,15 @@ def resume(
     except FileNotFoundError:
         _abort("No tasks found. Use 'podtran run AUDIO' to create a new task.")
         return  # unreachable, _abort raises
-    if background and task_manifest.status != "completed":
+    if background and (
+        task_manifest.status != "completed" or output_target is not None
+    ):
         _ensure_background_resume_available(task_manifest, task_store, config, workdir)
+    _save_output_target(task_manifest, task_store, output_target)
     effective_proxy = _save_proxy_override(cfg, task_manifest, task_store, override)
     with proxy_environment(effective_proxy, cfg.no_proxy):
         if background:
-            if task_manifest.status == "completed":
+            if task_manifest.status == "completed" and output_target is None:
                 console.print(
                     f"[yellow]Task is already complete:[/yellow] {task_manifest.task_id}"
                 )
@@ -891,6 +913,7 @@ def status(
         console.print(
             f"voices={len(profiles)} cloned={cloned} failed_voice_profiles={failed_profiles}"
         )
+    _print_status_output_path(task_manifest, cfg, paths, executor)
 
 
 @app.command(
@@ -1037,11 +1060,19 @@ def compose(
     no_proxy: bool = typer.Option(
         False, "--no-proxy", help="Force direct connections; saved for future resumes."
     ),
+    output: Optional[str] = typer.Option(
+        None,
+        "-o",
+        "--output",
+        help="Output file path or directory for the final MP3; saved on the task.",
+    ),
 ) -> None:
     override = _proxy_override(proxy, no_proxy)
+    output_target = _parse_output_target(output) if output is not None else None
     cfg, task_manifest, paths, executor, _, fingerprints = _load_task_context(
         task, config, workdir
     )
+    _save_output_target(task_manifest, executor.task_store, output_target)
     effective_proxy = _save_proxy_override(
         cfg, task_manifest, executor.task_store, override
     )
@@ -1051,6 +1082,14 @@ def compose(
         with PipelineProgressReporter(console, show_overall=False) as reporter:
             _ensure_compose(
                 task_manifest, cfg, paths, executor, fingerprints, reporter=reporter
+            )
+        final_output_path = _resolved_compose_output_path(
+            task_manifest, cfg, paths, executor
+        )
+        if final_output_path is not None and final_output_path.exists():
+            console.print(
+                f"[green]Output file:[/green] {escape_markup(str(final_output_path.resolve()))}",
+                soft_wrap=True,
             )
 
 
@@ -1090,6 +1129,8 @@ def _should_dispatch_root_task(argv: list[str]) -> bool:
         "--min_speakers",
         "--max_speakers",
         "--proxy",
+        "-o",
+        "--output",
     }
     boolean_options = {
         "--preview",
@@ -1105,6 +1146,9 @@ def _should_dispatch_root_task(argv: list[str]) -> bool:
             return False
         if token in option_with_value:
             index += 2
+            continue
+        if any(token.startswith(f"{option}=") for option in option_with_value):
+            index += 1
             continue
         if token in boolean_options:
             index += 1
@@ -1155,6 +1199,46 @@ def _load_runtime(
     return cfg, workdir, task_store, cache_store, fingerprints
 
 
+def _parse_output_target(raw_output: str) -> tuple[str, str]:
+    cleaned = raw_output.strip()
+    if not cleaned:
+        raise typer.BadParameter("--output cannot be empty.")
+    ends_with_sep = cleaned.endswith(("/", "\\"))
+    expanded = Path(cleaned).expanduser()
+    if ends_with_sep or expanded.is_dir() or cleaned in {".", ".."}:
+        resolved_dir = expanded.resolve()
+        if resolved_dir.exists() and not resolved_dir.is_dir():
+            raise typer.BadParameter(
+                f"--output directory path is an existing file: {resolved_dir}"
+            )
+        return str(resolved_dir), ""
+    resolved_file = expanded.resolve()
+    return str(resolved_file.parent), str(resolved_file)
+
+
+def _resolve_default_output_dir(cfg: AppConfig) -> str:
+    configured = cfg.compose.output_dir.strip()
+    if configured:
+        resolved = Path(configured).expanduser().resolve()
+        if resolved.exists() and not resolved.is_dir():
+            raise RuntimeError(f"compose.output_dir is not a directory: {resolved}")
+        return str(resolved)
+    return str(Path.cwd().resolve())
+
+
+def _save_output_target(
+    task: TaskManifest,
+    store: TaskStore,
+    output_target: tuple[str, str] | None,
+) -> None:
+    if output_target is None:
+        return
+    output_dir, output_path = output_target
+    task.output_dir = output_dir
+    task.output_path = output_path
+    store.save_task(task)
+
+
 def _run_task(
     audio: Path | str,
     config_path: Optional[Path],
@@ -1164,6 +1248,8 @@ def _run_task(
     min_speakers: int = DEFAULT_MIN_SPEAKERS,
     max_speakers: int = DEFAULT_MAX_SPEAKERS,
     proxy_override: str | None = None,
+    output_override: str | None = None,
+    output_target: tuple[str, str] | None = None,
     sponsorblock: bool | None = None,
 ) -> None:
     if not is_http_url(str(audio)):
@@ -1174,6 +1260,11 @@ def _run_task(
     )
     if sponsorblock is not None:
         cfg.download.sponsorblock = sponsorblock
+    resolved_output_target = (
+        output_target
+        if output_target is not None
+        else (_resolve_default_output_dir(cfg), "")
+    )
     task_manifest = _create_run_task(
         audio,
         cfg,
@@ -1182,6 +1273,8 @@ def _run_task(
         background=background,
         min_speakers=min_speakers,
         max_speakers=max_speakers,
+        output_override=output_override,
+        output_target=resolved_output_target,
     )
     effective_proxy = _save_proxy_override(
         cfg, task_manifest, task_store, proxy_override
@@ -1218,20 +1311,34 @@ def _create_run_task(
     background: bool,
     min_speakers: int,
     max_speakers: int,
+    output_override: str | None = None,
+    output_target: tuple[str, str] = ("", ""),
 ) -> TaskManifest:
+    output_dir, output_path = output_target
     entry_command = _entry_command(
         audio,
         preview,
         background,
         min_speakers,
         max_speakers,
+        output=output_override,
     )
     if is_http_url(str(audio)):
         return task_store.create_url_task(
-            str(audio), cfg, entry_command, preview=preview
+            str(audio),
+            cfg,
+            entry_command,
+            preview=preview,
+            output_dir=output_dir,
+            output_path=output_path,
         )
     return task_store.create_task(
-        Path(audio), cfg, entry_command=entry_command, preview=preview
+        Path(audio),
+        cfg,
+        entry_command=entry_command,
+        preview=preview,
+        output_dir=output_dir,
+        output_path=output_path,
     )
 
 
@@ -1536,6 +1643,7 @@ def _entry_command(
     background: bool,
     min_speakers: int,
     max_speakers: int,
+    output: str | None = None,
 ) -> str:
     preview_flag = " --preview" if preview else ""
     background_flag = " --background" if background else ""
@@ -1544,7 +1652,8 @@ def _entry_command(
         speaker_flags += f" --min_speakers {min_speakers}"
     if max_speakers != DEFAULT_MAX_SPEAKERS:
         speaker_flags += f" --max_speakers {max_speakers}"
-    return f"podtran{preview_flag}{background_flag}{speaker_flags} {audio}"
+    output_flag = f" -o {output}" if output else ""
+    return f"podtran{preview_flag}{background_flag}{speaker_flags}{output_flag} {audio}"
 
 
 def _load_task_context(
@@ -1695,9 +1804,14 @@ def _execute_pipeline(
             )
             raise typer.Exit(code=1)
     console.print(f"[green]Task complete:[/green] {task_manifest.task_id}")
-    final_output_path = _compose_output_path(task_manifest, cfg, paths)
-    if final_output_path.exists():
-        console.print(f"[green]Output file:[/green] {final_output_path.resolve()}")
+    final_output_path = _resolved_compose_output_path(
+        task_manifest, cfg, paths, executor
+    )
+    if final_output_path is not None and final_output_path.exists():
+        console.print(
+            f"[green]Output file:[/green] {escape_markup(str(final_output_path.resolve()))}",
+            soft_wrap=True,
+        )
     return decisions
 
 
@@ -1707,6 +1821,12 @@ def _print_task_stage_status(
     paths: ArtifactPaths,
     executor: StageExecutor,
 ) -> None:
+    compose_manifest = executor.load_manifest("compose")
+    compose_refs = (
+        compose_manifest.output_refs
+        if compose_manifest is not None and compose_manifest.output_refs
+        else _compose_output_refs(task_manifest, cfg, paths, executor)
+    )
     stage_specs = [
         ("transcribe", {"transcript_json": "transcript.json"}),
         (
@@ -1714,7 +1834,7 @@ def _print_task_stage_status(
             {"segments_json": "segments.json", "translated_json": "translated.json"},
         ),
         ("synthesize", _synthesize_output_refs(cfg)),
-        ("compose", _compose_output_refs(task_manifest, cfg)),
+        ("compose", compose_refs),
     ]
 
     if task_manifest.source_url:
@@ -1743,6 +1863,45 @@ def _print_task_stage_status(
         error = _truncate(manifest.error) if manifest and manifest.error else "-"
         table.add_row(stage, stage_status, outputs_present, error)
     console.print(table)
+
+
+def _print_status_output_path(
+    task_manifest: TaskManifest,
+    cfg: AppConfig,
+    paths: ArtifactPaths,
+    executor: StageExecutor,
+) -> None:
+    compose_manifest = executor.load_manifest("compose")
+    if compose_manifest is not None and compose_manifest.output_refs.get(
+        "final_output"
+    ):
+        resolved = resolve_output_ref(
+            paths.task_dir, compose_manifest.output_refs["final_output"]
+        ).resolve()
+        suffix = "" if resolved.exists() else " (missing)"
+        console.print(f"output={resolved}{suffix}", soft_wrap=True, markup=False)
+        return
+    if task_manifest.output_path:
+        console.print(
+            f"output={Path(task_manifest.output_path).resolve()} (pending)",
+            soft_wrap=True,
+            markup=False,
+        )
+        return
+    if task_manifest.output_dir:
+        if task_manifest.source_url and not task_manifest.source_audio_path:
+            console.print(
+                f"output_dir={Path(task_manifest.output_dir).resolve()}",
+                soft_wrap=True,
+                markup=False,
+            )
+        else:
+            expected = _compose_delivery_path(task_manifest, cfg).resolve()
+            console.print(
+                f"output={expected} (pending)",
+                soft_wrap=True,
+                markup=False,
+            )
 
 
 def _require_artifact(path: Path, stage_name: str, artifact_name: str) -> None:
@@ -2312,12 +2471,19 @@ def _ensure_compose(
     reporter: PipelineProgressReporter | None = None,
 ) -> StageDecision:
     audio = Path(task_manifest.processing_audio_path)
-    output_refs = _compose_output_refs(task_manifest, cfg)
     input_fingerprints = {
         "source_audio": task_manifest.processing_audio_sha256,
         "translated_json": fingerprints.hash_json(paths.translated_json),
     }
     config_fingerprint = fingerprints.hash_config_subset(cfg, COMPOSE_CONFIG_KEYS)
+    output_refs = _compose_output_refs(
+        task_manifest,
+        cfg,
+        paths,
+        executor,
+        input_fingerprints=input_fingerprints,
+        config_fingerprint=config_fingerprint,
+    )
     cache_key = fingerprints.build_stage_cache_key(
         "compose", COMPOSE_STAGE_VERSION, input_fingerprints, config_fingerprint
     )
@@ -2338,21 +2504,24 @@ def _ensure_compose(
             reporter.skip_stage("compose", "up-to-date")
         return StageDecision("compose", "up-to-date", "task outputs current")
 
+    target_path = _compose_delivery_path(task_manifest, cfg)
+    manifest.output_refs = {"final_output": str(target_path.resolve())}
     executor.start(manifest)
     try:
         ensure_command(FFMPEG_COMMAND)
         ensure_command(FFPROBE_COMMAND)
         segments = read_model_list(paths.translated_json, SegmentRecord)
         selected_mode = cfg.compose.mode
-        output_path = _compose_output_path(task_manifest, cfg, paths)
+        tag = _compose_output_tag(cfg)
+        staged_path = paths.final_dir / _compose_output_filename(task_manifest, tag)
         if reporter is not None:
             reporter.start_stage("compose", 1, "Scanning segments")
         compose_output(
             audio,
             segments,
             cfg,
-            paths.temp_dir / f"compose_{_compose_output_suffix(cfg)}",
-            output_path,
+            paths.temp_dir / f"compose_{tag}",
+            staged_path,
             selected_mode,
             progress_callback=(
                 lambda completed, total_steps, message: reporter.update_stage(
@@ -2362,9 +2531,16 @@ def _ensure_compose(
             if reporter is not None
             else None,
         )
+        try:
+            delivered_path = atomic_move_file(staged_path, target_path)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Failed to move final audio to {target_path}: {exc}. "
+                f"Composed audio was kept at {staged_path.resolve()}"
+            ) from exc
         executor.complete(manifest)
         if reporter is not None:
-            reporter.complete_stage("compose", f"compose done: {output_path.name}")
+            reporter.complete_stage("compose", f"compose done: {delivered_path}")
         return StageDecision("compose", "run", reason or "stage needs execution")
     except KeyboardInterrupt:
         if reporter is not None:
@@ -2410,29 +2586,107 @@ def _synthesize_output_refs(cfg: AppConfig) -> dict[str, str]:
     return refs
 
 
-def _compose_output_refs(task_manifest: TaskManifest, cfg: AppConfig) -> dict[str, str]:
-    return {
-        "final_output": f"final/{_compose_output_filename(task_manifest, _compose_output_suffix(cfg))}"
-    }
+def _legacy_compose_output_ref(
+    task_manifest: TaskManifest,
+    paths: ArtifactPaths,
+    executor: StageExecutor | None,
+    *,
+    input_fingerprints: dict[str, str] | None = None,
+    config_fingerprint: str | None = None,
+) -> str | None:
+    if executor is None or task_manifest.output_dir or task_manifest.output_path:
+        return None
+    previous = executor.load_manifest("compose")
+    if previous is None or previous.status != "completed":
+        return None
+    ref = previous.output_refs.get("final_output")
+    if not ref or Path(ref).is_absolute():
+        return None
+    if not resolve_output_ref(paths.task_dir, ref).exists():
+        return None
+    if input_fingerprints is not None:
+        for key, value in input_fingerprints.items():
+            if previous.input_fingerprints.get(key) != value:
+                return None
+    if (
+        config_fingerprint is not None
+        and previous.config_fingerprint != config_fingerprint
+    ):
+        return None
+    return ref
 
 
-def _compose_output_filename(task_manifest: TaskManifest, suffix: str) -> str:
+def _compose_output_refs(
+    task_manifest: TaskManifest,
+    cfg: AppConfig,
+    paths: ArtifactPaths | None = None,
+    executor: StageExecutor | None = None,
+    *,
+    input_fingerprints: dict[str, str] | None = None,
+    config_fingerprint: str | None = None,
+) -> dict[str, str]:
+    if paths is not None:
+        legacy_ref = _legacy_compose_output_ref(
+            task_manifest,
+            paths,
+            executor,
+            input_fingerprints=input_fingerprints,
+            config_fingerprint=config_fingerprint,
+        )
+        if legacy_ref is not None:
+            return {"final_output": legacy_ref}
+    return {"final_output": str(_compose_delivery_path(task_manifest, cfg).resolve())}
+
+
+def _compose_output_filename(task_manifest: TaskManifest, tag: str) -> str:
     stem = Path(task_manifest.source_audio_name).stem
     if task_manifest.preview:
-        stem = f"{stem}.preview"
-    return f"{stem}.{suffix}.mp3"
+        return f"{stem}.{tag}.preview.mp3"
+    return f"{stem}.{tag}.mp3"
+
+
+def _compose_delivery_path(task_manifest: TaskManifest, cfg: AppConfig) -> Path:
+    if task_manifest.output_path:
+        return Path(task_manifest.output_path).expanduser().resolve()
+    base_dir = (
+        Path(task_manifest.output_dir).expanduser().resolve()
+        if task_manifest.output_dir
+        else Path(_resolve_default_output_dir(cfg))
+    )
+    return base_dir / _compose_output_filename(task_manifest, _compose_output_tag(cfg))
 
 
 def _compose_output_path(
-    task_manifest: TaskManifest, cfg: AppConfig, paths: ArtifactPaths
+    task_manifest: TaskManifest,
+    cfg: AppConfig,
+    paths: ArtifactPaths | None = None,
+    executor: StageExecutor | None = None,
 ) -> Path:
-    return paths.final_dir / _compose_output_filename(
-        task_manifest, _compose_output_suffix(cfg)
-    )
+    if paths is not None:
+        legacy_ref = _legacy_compose_output_ref(task_manifest, paths, executor)
+        if legacy_ref is not None:
+            return resolve_output_ref(paths.task_dir, legacy_ref)
+    return _compose_delivery_path(task_manifest, cfg)
 
 
-def _compose_output_suffix(cfg: AppConfig) -> str:
-    return "replace" if cfg.compose.mode.lower() == "replace" else "interleave"
+def _resolved_compose_output_path(
+    task_manifest: TaskManifest,
+    cfg: AppConfig,
+    paths: ArtifactPaths,
+    executor: StageExecutor,
+) -> Path | None:
+    compose_manifest = executor.load_manifest("compose")
+    if compose_manifest is not None and compose_manifest.output_refs.get(
+        "final_output"
+    ):
+        return resolve_output_ref(
+            paths.task_dir, compose_manifest.output_refs["final_output"]
+        )
+    return _compose_output_path(task_manifest, cfg, paths, executor)
+
+
+def _compose_output_tag(cfg: AppConfig) -> str:
+    return "zh" if cfg.compose.mode.lower() == "replace" else "en-zh"
 
 
 def _task_mode_label(task_manifest: TaskManifest) -> str:

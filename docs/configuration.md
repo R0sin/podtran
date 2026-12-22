@@ -258,14 +258,15 @@ Apple GPU 转写使用 MLX Whisper，词级对齐和说话人区分仍使用 CPU
 
 ## 输出模式与倍速
 
-默认 `mode = "interleave"`，保留英文原声并穿插中文配音。
+默认 `mode = "interleave"`，保留英文原声并穿插中文配音，输出 `<原文件名>.en-zh.mp3`。
 
-如果在 `[compose]` 里设置 `mode = "replace"`，完整任务会生成 `<原文件名>.replace.mp3`，表示只保留中文配音；预览任务的文件名另带 `.preview` 标记。
+如果在 `[compose]` 里设置 `mode = "replace"`，完整任务会生成 `<原文件名>.zh.mp3`，表示只保留中文配音；预览任务的文件名另带 `.preview` 标记（如 `<原文件名>.en-zh.preview.mp3`、`<原文件名>.zh.preview.mp3`）。
 
-可在配置文件的 `[compose]` 中分别调整英文原声和中文译声的播放倍速：
+最终 MP3 默认输出到运行命令时的当前目录，同名文件直接覆盖。也可以在 `[compose]` 中设置全局默认输出目录（留空则使用当前执行目录），或在命令行通过 `-o / --output` 为单次任务指定输出目录或文件路径：
 
 ```toml
 [compose]
+output_dir = ""
 english_speed = 1.0
 chinese_speed = 1.0
 ```

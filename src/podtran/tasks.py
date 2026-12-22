@@ -28,6 +28,8 @@ class TaskStore:
         entry_command: str,
         *,
         preview: bool = False,
+        output_dir: str = "",
+        output_path: str = "",
     ) -> TaskManifest:
         resolved_audio = audio.resolve()
         source_audio_sha256 = self.fingerprints.hash_file(resolved_audio)
@@ -53,6 +55,8 @@ class TaskStore:
                 processing_audio_sha256=processing_hash,
                 preview=preview,
                 preview_duration_seconds=PREVIEW_DURATION_SECONDS if preview else 0.0,
+                output_dir=output_dir,
+                output_path=output_path,
             )
         except BaseException:
             remove_path(paths.task_dir)
@@ -65,6 +69,8 @@ class TaskStore:
         entry_command: str,
         *,
         preview: bool = False,
+        output_dir: str = "",
+        output_path: str = "",
     ) -> TaskManifest:
         task_id = self._build_unique_task_id(self.fingerprints.hash_value(url))
         timestamp = _utc_now()
@@ -83,6 +89,8 @@ class TaskStore:
             entry_command=entry_command,
             config_hash=self.fingerprints.hash_value(model_dump(config_snapshot)),
             config_snapshot=model_dump(config_snapshot),
+            output_dir=output_dir,
+            output_path=output_path,
             current_stage="download",
         )
         self.save_task(manifest)
@@ -101,6 +109,8 @@ class TaskStore:
         preview: bool = False,
         preview_start_seconds: float = 0.0,
         preview_duration_seconds: float = 0.0,
+        output_dir: str = "",
+        output_path: str = "",
     ) -> TaskManifest:
         resolved_audio = audio.resolve()
         resolved_processing_audio = processing_audio.resolve()
@@ -123,6 +133,8 @@ class TaskStore:
             entry_command=entry_command,
             config_hash=self.fingerprints.hash_value(model_dump(config_snapshot)),
             config_snapshot=model_dump(config_snapshot),
+            output_dir=output_dir,
+            output_path=output_path,
             current_stage="",
             status="pending",
         )

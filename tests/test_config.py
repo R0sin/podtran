@@ -615,3 +615,28 @@ def test_proxy_round_trip_and_cache_fingerprints(tmp_path):
         assert fingerprints.hash_config_subset(
             config, keys
         ) == fingerprints.hash_config_subset(AppConfig(), keys)
+
+
+@pytest.mark.parametrize(
+    "output_dir",
+    ["", "~/Podcasts", "/tmp/podtran-out", r"D:\Podcasts\Output"],
+)
+def test_compose_output_dir_roundtrip_and_fingerprints(
+    tmp_path: Path, output_dir: str
+) -> None:
+    assert AppConfig().compose.output_dir == ""
+    config = AppConfig(compose={"output_dir": output_dir})
+    path = tmp_path / "config.toml"
+    path.write_text(render_config_toml(config), encoding="utf-8")
+    assert load_config(path).compose.output_dir == output_dir
+
+    fingerprints = FingerprintService(tmp_path / "indexes")
+    for keys in [
+        TRANSCRIBE_CONFIG_KEYS,
+        TRANSLATE_CONFIG_KEYS,
+        SYNTHESIZE_CONFIG_KEYS,
+        COMPOSE_CONFIG_KEYS,
+    ]:
+        assert fingerprints.hash_config_subset(
+            config, keys
+        ) == fingerprints.hash_config_subset(AppConfig(), keys)

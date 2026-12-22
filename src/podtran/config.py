@@ -195,6 +195,7 @@ class ComposeConfig(BaseModel):
     gap_en_to_cn_ms: int = 200
     gap_cn_to_en_ms: int = 400
     output_bitrate: str = "192k"
+    output_dir: str = ""
 
 
 class DownloadConfig(BaseModel):
@@ -470,6 +471,8 @@ def render_config_toml(config: AppConfig) -> str:
         f"gap_en_to_cn_ms = {config.compose.gap_en_to_cn_ms}",
         f"gap_cn_to_en_ms = {config.compose.gap_cn_to_en_ms}",
         f'output_bitrate = "{config.compose.output_bitrate}"',
+        "# Default output directory for final MP3s; empty uses the current working directory.",
+        f"output_dir = {json.dumps(config.compose.output_dir)}",
         "",
     ]
     return "\n".join(lines)

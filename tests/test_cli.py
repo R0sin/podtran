@@ -1461,6 +1461,10 @@ def test_preview_compose_uses_processing_audio_and_preview_output_name(
     tmp_path: Path, monkeypatch
 ) -> None:
     cfg, store, task_manifest = _preview_task(tmp_path)
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+    task_manifest.output_dir = str(out_dir.resolve())
+    store.save_task(task_manifest)
     paths = store.paths_for(task_manifest)
     executor = StageExecutor(store, task_manifest, paths)
     fingerprints = FingerprintService(paths.cache_indexes_dir)
@@ -1502,8 +1506,12 @@ def test_preview_compose_uses_processing_audio_and_preview_output_name(
     cli._ensure_compose(task_manifest, cfg, paths, executor, fingerprints)
 
     manifest = read_model(paths.manifest_path("compose"), StageManifest)
+    expected_final = (out_dir / "episode.en-zh.preview.mp3").resolve()
     assert captured["source_audio"] == Path(task_manifest.processing_audio_path)
-    assert captured["output_path"].name == "episode.preview.interleave.mp3"
+    assert captured["output_path"] == paths.final_dir / "episode.en-zh.preview.mp3"
+    assert not captured["output_path"].exists()
+    assert expected_final.read_bytes() == b"final"
+    assert manifest.output_refs == {"final_output": str(expected_final)}
     assert (
         manifest.input_fingerprints["source_audio"]
         == task_manifest.processing_audio_sha256
@@ -1514,12 +1522,14 @@ def test_execute_pipeline_prints_absolute_output_path_for_preview_task(
     tmp_path: Path, monkeypatch
 ) -> None:
     cfg, store, task_manifest = _preview_task(tmp_path)
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+    task_manifest.output_dir = str(out_dir.resolve())
+    store.save_task(task_manifest)
     cache_store = CacheStore(tmp_path / "artifacts" / "cache")
     fingerprints = FingerprintService(tmp_path / "artifacts" / "cache" / "_indexes")
     recorded_console = Console(record=True, width=160)
-    expected_output_path = (
-        store.paths_for(task_manifest).final_dir / "episode.preview.interleave.mp3"
-    )
+    expected_output_path = (out_dir / "episode.en-zh.preview.mp3").resolve()
     previous_console = cli.console
 
     monkeypatch.setattr(
@@ -1541,7 +1551,7 @@ def test_execute_pipeline_prints_absolute_output_path_for_preview_task(
     def fake_ensure_compose(
         task_manifest, cfg, paths, executor, fingerprints, reporter=None
     ):
-        output_path = cli._compose_output_path(task_manifest, cfg, paths)
+        output_path = cli._compose_output_path(task_manifest, cfg, paths, executor)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"final")
         return cli.StageDecision("compose", "run", "test")
@@ -1555,9 +1565,9 @@ def test_execute_pipeline_prints_absolute_output_path_for_preview_task(
         cli.console = previous_console
 
     assert "Task complete:" in rendered
-    assert f"Output file: {expected_output_path.resolve()}".replace(
+    assert f"Output file: {expected_output_path}".replace("\n", "") in rendered.replace(
         "\n", ""
-    ) in rendered.replace("\n", "")
+    )
 
 
 def test_cache_clean_accepts_date_only_before(tmp_path: Path) -> None:
@@ -3426,3 +3436,487 @@ def test_sponsorblock_resume_uses_saved_choice_before_preview(tmp_path, monkeypa
         cli, "download_audio", lambda *args: pytest.fail("download repeated")
     )
     cli._ensure_download(task, cfg, paths, executor, fingerprints)
+
+
+@pytest.mark.parametrize(
+    ("mode", "preview", "expected_name"),
+    [
+        ("interleave", False, "episode.en-zh.mp3"),
+        ("replace", False, "episode.zh.mp3"),
+        ("interleave", True, "episode.en-zh.preview.mp3"),
+        ("replace", True, "episode.zh.preview.mp3"),
+    ],
+)
+def test_compose_output_filename_scheme(
+    tmp_path: Path, mode: str, preview: bool, expected_name: str
+) -> None:
+    cfg = AppConfig(compose={"mode": mode})
+    task_manifest = TaskManifest(
+        task_id="20260408-120000-aaaaaa",
+        created_at="2026-04-08T12:00:00+00:00",
+        updated_at="2026-04-08T12:00:00+00:00",
+        source_audio_path=str(tmp_path / "episode.mp3"),
+        source_audio_name="episode.mp3",
+        source_audio_sha256="abc",
+        preview=preview,
+        entry_command="podtran episode.mp3",
+        config_hash="cfg",
+        output_dir=str(tmp_path.resolve()),
+    )
+    assert cli._compose_delivery_path(task_manifest, cfg) == (
+        tmp_path.resolve() / expected_name
+    )
+
+
+def test_root_output_shortcut() -> None:
+    assert cli._should_dispatch_root_task(["-o", "out.mp3", "episode.mp3"])
+    assert cli._should_dispatch_root_task(["--output", "out/", "episode.mp3"])
+    assert cli._should_dispatch_root_task(["--output=out.mp3", "episode.mp3"])
+
+
+def test_run_records_cwd_and_resume_from_other_dir_delivers_to_recorded_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workdir = tmp_path / "workdir"
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    config_path, _ = _create_config(workdir)
+    audio = tmp_path / "episode.mp3"
+    audio.write_bytes(b"audio")
+
+    monkeypatch.chdir(dir_a)
+    monkeypatch.setattr(cli, "_execute_pipeline", lambda *a, **k: [])
+    result = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(audio),
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    cfg, _, store, _, fingerprints = cli._load_runtime(config_path, workdir)
+    task = store.load_latest_task()
+    assert task.output_dir == str(dir_a.resolve())
+    assert task.output_path == ""
+
+    paths = store.paths_for(task)
+    tts_audio = paths.tts_dir / "seg_1.wav"
+    tts_audio.parent.mkdir(parents=True, exist_ok=True)
+    tts_audio.write_bytes(b"tts")
+    write_json(
+        paths.translated_json,
+        [
+            _segment(
+                "seg_1",
+                None,
+                status="completed",
+                tts_audio_path=str(tts_audio),
+                text_zh="你好",
+            )
+        ],
+    )
+
+    monkeypatch.chdir(dir_b)
+    monkeypatch.setattr(cli, "ensure_command", lambda command: None)
+    monkeypatch.setattr(
+        cli,
+        "compose_output",
+        lambda source, segs, c, temp, out, mode=None, progress_callback=None: (
+            out.parent.mkdir(parents=True, exist_ok=True),
+            out.write_bytes(b"mp3-bytes"),
+            out,
+        )[2],
+    )
+    executor = StageExecutor(store, task, paths)
+    decision = cli._ensure_compose(task, cfg, paths, executor, fingerprints)
+
+    assert decision.action == "run"
+    expected = (dir_a / "episode.en-zh.mp3").resolve()
+    assert expected.read_bytes() == b"mp3-bytes"
+    assert not (dir_b / "episode.en-zh.mp3").exists()
+    assert not (paths.final_dir / "episode.en-zh.mp3").exists()
+
+
+def test_compose_output_dir_config_and_cli_output_precedence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workdir = tmp_path / "workdir"
+    cwd_dir = tmp_path / "cwd"
+    cfg_out_dir = tmp_path / "configured_out"
+    cli_out_dir = tmp_path / "cli_out"
+    cwd_dir.mkdir()
+    cfg_out_dir.mkdir()
+    cli_out_dir.mkdir()
+    config_path, cfg = _create_config(workdir)
+    cfg.compose.output_dir = str(cfg_out_dir)
+    config_path.write_text(cli.render_config_toml(cfg), encoding="utf-8")
+    audio = tmp_path / "episode.mp3"
+    audio.write_bytes(b"audio")
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setattr(cli, "_execute_pipeline", lambda *a, **k: [])
+
+    # Uses compose.output_dir when -o is not passed
+    res_default = runner.invoke(
+        cli.app,
+        ["run", str(audio), "--config", str(config_path), "--workdir", str(workdir)],
+    )
+    assert res_default.exit_code == 0, res_default.output
+    store = cli._load_runtime(config_path, workdir)[2]
+    task1 = store.load_latest_task()
+    assert task1.output_dir == str(cfg_out_dir.resolve())
+    assert task1.output_path == ""
+
+    # -o existing dir overrides compose.output_dir
+    res_dir = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(audio),
+            "-o",
+            str(cli_out_dir),
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert res_dir.exit_code == 0, res_dir.output
+    task2 = store.load_latest_task()
+    assert task2.output_dir == str(cli_out_dir.resolve())
+    assert task2.output_path == ""
+
+    # -o nonexistent path with trailing slash is treated as directory
+    trailing_dir = tmp_path / "new_dir"
+    res_trailing = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(audio),
+            "-o",
+            f"{trailing_dir}/",
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert res_trailing.exit_code == 0, res_trailing.output
+    task3 = store.load_latest_task()
+    assert task3.output_dir == str(trailing_dir.resolve())
+    assert task3.output_path == ""
+
+    # -o file path sets explicit output_path
+    explicit_file = tmp_path / "nested" / "custom.mp3"
+    res_file = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(audio),
+            "-o",
+            str(explicit_file),
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert res_file.exit_code == 0, res_file.output
+    task4 = store.load_latest_task()
+    assert task4.output_dir == str(explicit_file.parent.resolve())
+    assert task4.output_path == str(explicit_file.resolve())
+
+
+def test_compose_overwrites_existing_output_and_keeps_staged_on_move_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg, store, task = _preview_task(tmp_path)
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+    task.output_dir = str(out_dir.resolve())
+    store.save_task(task)
+    paths = store.paths_for(task)
+    tts_audio = paths.tts_dir / "seg_1.wav"
+    tts_audio.parent.mkdir(parents=True, exist_ok=True)
+    tts_audio.write_bytes(b"tts")
+    write_json(
+        paths.translated_json,
+        [
+            _segment(
+                "seg_1",
+                None,
+                status="completed",
+                tts_audio_path=str(tts_audio),
+                text_zh="你好",
+            )
+        ],
+    )
+    target = (out_dir / "episode.en-zh.preview.mp3").resolve()
+    target.write_bytes(b"old-content")
+
+    monkeypatch.setattr(cli, "ensure_command", lambda command: None)
+    monkeypatch.setattr(
+        cli,
+        "compose_output",
+        lambda source, segs, c, temp, out, mode=None, progress_callback=None: (
+            out.parent.mkdir(parents=True, exist_ok=True),
+            out.write_bytes(b"new-content"),
+            out,
+        )[2],
+    )
+    executor = StageExecutor(store, task, paths)
+    fingerprints = FingerprintService(paths.cache_indexes_dir)
+    cli._ensure_compose(task, cfg, paths, executor, fingerprints)
+    assert target.read_bytes() == b"new-content"
+    assert not (paths.final_dir / "episode.en-zh.preview.mp3").exists()
+
+    # Now point output_path at an existing directory to force migration failure
+    blocking_dir = tmp_path / "blocking_dir"
+    blocking_dir.mkdir()
+    task.output_path = str(blocking_dir.resolve())
+    store.save_task(task)
+
+    with pytest.raises(RuntimeError, match="Composed audio was kept at"):
+        cli._ensure_compose(task, cfg, paths, executor, fingerprints)
+
+    staged = paths.final_dir / "episode.en-zh.preview.mp3"
+    assert staged.exists()
+    assert staged.read_bytes() == b"new-content"
+
+
+def test_atomic_move_file_handles_cross_device_exdev(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import errno
+    from podtran.artifacts import atomic_move_file
+
+    src = tmp_path / "src.mp3"
+    dst = tmp_path / "dest" / "out.mp3"
+    src.write_bytes(b"payload")
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(a, b):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(a, b)
+
+    monkeypatch.setattr("podtran.artifacts.os.replace", flaky_replace)
+    moved = atomic_move_file(src, dst)
+
+    assert moved == dst.resolve()
+    assert dst.read_bytes() == b"payload"
+    assert not src.exists()
+
+
+def test_legacy_task_preserves_intact_final_and_falls_back_to_cwd_on_recompose(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg, store, task = _preview_task(tmp_path)
+    # Simulate legacy task: empty output_dir/output_path and completed final/ ref
+    assert task.output_dir == ""
+    assert task.output_path == ""
+    paths = store.paths_for(task)
+    tts_audio = paths.tts_dir / "seg_1.wav"
+    tts_audio.parent.mkdir(parents=True, exist_ok=True)
+    tts_audio.write_bytes(b"tts")
+    write_json(
+        paths.translated_json,
+        [
+            _segment(
+                "seg_1",
+                None,
+                status="completed",
+                tts_audio_path=str(tts_audio),
+                text_zh="你好",
+            )
+        ],
+    )
+    legacy_file = paths.final_dir / "episode.preview.interleave.mp3"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_file.write_bytes(b"legacy-mp3")
+
+    fingerprints = FingerprintService(paths.cache_indexes_dir)
+    input_fps = {
+        "source_audio": task.processing_audio_sha256,
+        "translated_json": fingerprints.hash_json(paths.translated_json),
+    }
+    config_fp = fingerprints.hash_config_subset(cfg, cli.COMPOSE_CONFIG_KEYS)
+    executor = StageExecutor(store, task, paths)
+    executor.save_completed(
+        StageManifest(
+            stage="compose",
+            status="completed",
+            stage_version=cli.COMPOSE_STAGE_VERSION,
+            input_fingerprints=input_fps,
+            config_fingerprint=config_fp,
+            output_refs={"final_output": "final/episode.preview.interleave.mp3"},
+        )
+    )
+
+    # Intact legacy output stays up-to-date
+    decision = cli._ensure_compose(task, cfg, paths, executor, fingerprints)
+    assert decision.action == "up-to-date"
+
+    # When compose config changes, legacy task re-composes into current CWD with new naming
+    cwd_dir = tmp_path / "run_cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setattr(cli, "ensure_command", lambda command: None)
+    monkeypatch.setattr(
+        cli,
+        "compose_output",
+        lambda source, segs, c, temp, out, mode=None, progress_callback=None: (
+            out.parent.mkdir(parents=True, exist_ok=True),
+            out.write_bytes(b"recomposed"),
+            out,
+        )[2],
+    )
+    cfg.compose.chinese_speed = 1.25
+    decision2 = cli._ensure_compose(task, cfg, paths, executor, fingerprints)
+    assert decision2.action == "run"
+    expected_new = (cwd_dir / "episode.en-zh.preview.mp3").resolve()
+    assert expected_new.read_bytes() == b"recomposed"
+
+
+def test_compose_cli_output_override_and_status_missing_output(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workdir = tmp_path / "workdir"
+    config_path, cfg = _create_config(workdir)
+    audio = tmp_path / "episode.mp3"
+    audio.write_bytes(b"audio")
+    fingerprints = FingerprintService(workdir / "artifacts" / "cache" / "_indexes")
+    store = TaskStore(workdir, fingerprints)
+    task = store.create_task(
+        audio,
+        cfg,
+        f"podtran {audio}",
+        output_dir=str((tmp_path / "initial").resolve()),
+    )
+    paths = store.paths_for(task)
+    tts_audio = paths.tts_dir / "seg_1.wav"
+    tts_audio.parent.mkdir(parents=True, exist_ok=True)
+    tts_audio.write_bytes(b"tts")
+    write_json(
+        paths.translated_json,
+        [
+            _segment(
+                "seg_1",
+                None,
+                status="completed",
+                tts_audio_path=str(tts_audio),
+                text_zh="你好",
+            )
+        ],
+    )
+    custom_out = tmp_path / "custom" / "my_ep [1].mp3"
+    monkeypatch.setattr(cli, "ensure_command", lambda command: None)
+    monkeypatch.setattr(
+        cli,
+        "compose_output",
+        lambda source, segs, c, temp, out, mode=None, progress_callback=None: (
+            out.parent.mkdir(parents=True, exist_ok=True),
+            out.write_bytes(b"custom-mp3"),
+            out,
+        )[2],
+    )
+
+    compose_res = runner.invoke(
+        cli.app,
+        [
+            "compose",
+            task.task_id,
+            "-o",
+            str(custom_out),
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert compose_res.exit_code == 0, compose_res.output
+    assert custom_out.read_bytes() == b"custom-mp3"
+    assert str(custom_out.resolve()) in compose_res.output.replace("\n", "")
+    reloaded = store.load_task(task.task_id)
+    assert reloaded.output_path == str(custom_out.resolve())
+
+    # Status shows the delivered path
+    status_present = runner.invoke(
+        cli.app,
+        [
+            "status",
+            task.task_id,
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert status_present.exit_code == 0
+    assert f"output={custom_out.resolve()}" in status_present.output.replace("\n", "")
+    assert "(missing)" not in status_present.output
+
+    # After user moves/deletes the delivered file, status reports missing
+    custom_out.unlink()
+    status_missing = runner.invoke(
+        cli.app,
+        [
+            "status",
+            task.task_id,
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert status_missing.exit_code == 0
+    assert f"output={custom_out.resolve()} (missing)" in status_missing.output.replace(
+        "\n", ""
+    )
+
+
+def test_resume_background_with_output_override_runs_even_when_completed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workdir = tmp_path / "workdir"
+    config_path, cfg = _create_config(workdir)
+    audio = tmp_path / "episode.mp3"
+    audio.write_bytes(b"audio")
+    store = cli._load_runtime(config_path, workdir)[2]
+    task = store.create_task(audio, cfg, f"podtran {audio}")
+    task.status = "completed"
+    store.save_task(task)
+    started: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "_start_background_resume",
+        lambda task_manifest, *a, **k: started.append(task_manifest.output_path),
+    )
+
+    new_target = tmp_path / "reexport.mp3"
+    result = runner.invoke(
+        cli.app,
+        [
+            "resume",
+            task.task_id,
+            "--background",
+            "-o",
+            str(new_target),
+            "--config",
+            str(config_path),
+            "--workdir",
+            str(workdir),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert started == [str(new_target.resolve())]
+    assert store.load_task(task.task_id).output_path == str(new_target.resolve())

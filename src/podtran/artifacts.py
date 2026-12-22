@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -173,8 +174,33 @@ def remove_path(path: Path) -> None:
         path.unlink()
 
 
+def atomic_move_file(source: Path, destination: Path) -> Path:
+    """Move a staged file to destination, overwriting atomically across devices."""
+    resolved_source = source.resolve()
+    resolved_destination = destination.resolve()
+    if resolved_destination.exists() and resolved_destination.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {resolved_destination}")
+    if resolved_source == resolved_destination:
+        return resolved_destination
+    resolved_destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(resolved_source, resolved_destination)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        with atomic_output_path(resolved_destination) as temporary:
+            shutil.copyfile(resolved_source, temporary)
+        resolved_source.unlink(missing_ok=True)
+    return resolved_destination
+
+
+def resolve_output_ref(base_dir: Path, ref: str) -> Path:
+    path = Path(ref)
+    return path if path.is_absolute() else base_dir / path
+
+
 def output_refs_exist(base_dir: Path, output_refs: dict[str, str]) -> bool:
-    for relative_path in output_refs.values():
-        if not (base_dir / relative_path).exists():
+    for ref in output_refs.values():
+        if not resolve_output_ref(base_dir, ref).exists():
             return False
     return True
